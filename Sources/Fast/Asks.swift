@@ -501,7 +501,7 @@ extension Browser {
             if let refused = media.first(where: { [.denied, .restricted].contains(Self.macSaid($0)) }) {
                 decisionHandler(.deny)
                 if let tab = owner {
-                    ask(PageAsk(kind: .barred(refused == .video ? .camera : .microphone), host: host), on: tab) { _, _ in }
+                    askBarred(refused == .video ? .camera : .microphone, host: host, on: tab)
                 }
                 return
             }
@@ -534,7 +534,7 @@ extension Browser {
                     if let self, let tab = owner, let webView,
                        tab.builtPage === webView, tab.address == pageAddress {
                         let no = media.first { Self.macSaid($0) != .authorized } ?? .video
-                        self.ask(PageAsk(kind: .barred(no == .video ? .camera : .microphone), host: host), on: tab) { _, _ in }
+                        self.askBarred(no == .video ? .camera : .microphone, host: host, on: tab)
                     }
                 }
             }
@@ -547,7 +547,7 @@ extension Browser {
         // macOS said no to yab itself: the site's question can't be kept.
         if let refused = media.first(where: { [.denied, .restricted].contains(Self.macSaid($0)) }) {
             decisionHandler(.deny)
-            ask(PageAsk(kind: .barred(refused == .video ? .camera : .microphone), host: host), on: tab) { _, _ in }
+            askBarred(refused == .video ? .camera : .microphone, host: host, on: tab)
             return
         }
         let requestID = UUID()
@@ -615,6 +615,12 @@ extension Browser {
                 once(granted)
             }
         }
+    }
+
+    private func askBarred(_ what: PageAsk.Barred, host: String, on tab: Tab) {
+        let kind: PageAsk.Kind = .barred(what)
+        guard !tab.asks.contains(where: { $0.kind == kind }) else { return }
+        ask(PageAsk(kind: kind, host: host), on: tab) { _, _ in }
     }
 
     /// A site as the camera and the microphone are remembered for it: its

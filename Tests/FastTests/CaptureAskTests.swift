@@ -119,11 +119,12 @@ struct CaptureAskTests {
             let site = Browser.origin(scheme: origin.scheme, host: origin.host, port: origin.port)
             Store.settings.set(true, forKey: Browser.captureKey(site, .camera))
 
-            // macOS denied camera access: remembered grant must deny and show .barred.
+            // macOS denied camera access: remembered grant must deny and show one .barred card.
             Browser.macStatusInTests = { _ in .denied }
             var replies: [PagePermission] = []
             browser.askCapture(tab.page, origin, .camera) { replies.append($0) }
-            #expect(replies == [.deny])
+            browser.askCapture(tab.page, origin, .camera) { replies.append($0) }
+            #expect(replies == [.deny, .deny])
             #expect(tab.asks.map(\.kind) == [.barred(.camera)])
             browser.dropAsks(tab)
 
@@ -136,7 +137,7 @@ struct CaptureAskTests {
             }
             browser.askCapture(tab.page, origin, .camera) { replies.append($0) }
             #expect(asked == [.video])
-            #expect(replies == [.deny, .grant])
+            #expect(replies == [.deny, .deny, .grant])
             #expect(tab.asks.isEmpty)
         }
     }
