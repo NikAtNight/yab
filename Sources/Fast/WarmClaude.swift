@@ -39,11 +39,12 @@ final class WarmClaude {
         self.resolveLaunch = resolveLaunch
         self.args = args
         Self.instances.append(Weak(self))
-        if background {
+        if !tidy {
             aiObserver = NotificationCenter.default.addObserver(forName: AIUse.changed, object: nil, queue: nil) { [weak self] _ in
                 let check: @MainActor () -> Void = {
                     guard let self else { return }
-                    if self.permission?.valid == false || self.starting?.permit.valid == false {
+                    let settings = self.permission?.settings ?? self.starting?.permit.settings ?? Store.settings
+                    if self.permission?.valid == false || self.starting?.permit.valid == false || AIUse.level(in: settings) == .off {
                         self.stop()
                     }
                 }
@@ -130,7 +131,7 @@ final class WarmClaude {
         let permission = tidy ? ProviderLaunchPermit.forTidy("claude") : (consent ?? ProviderConsent.shared).permit("claude")
         let scoped: ProviderLaunchPermit?
         if let admission { scoped = permission?.forBackground(admission) } else { scoped = permission }
-        guard let permit = scoped, permit.valid else { return ready(false) }
+        guard let permit = scoped, permit.valid, (tidy || AIUse.level(in: permit.settings) != .off) else { return ready(false) }
         if background, process?.isRunning == true, self.permission?.valid != true { stop() }
         stopping?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.stop() }
@@ -231,7 +232,7 @@ final class WarmClaude {
     }
 
     private func send(_ text: String) {
-        guard let permission, permission.valid else { stop(); return }
+        guard let permission, permission.valid, (tidy || AIUse.level(in: permission.settings) != .off) else { stop(); return }
         let message: [String: Any] = ["type": "user", "message": ["role": "user", "content": [["type": "text", "text": text]]]]
         guard var line = try? JSONSerialization.data(withJSONObject: message), let writer else { return }
         line.append(0x0A)
@@ -242,7 +243,7 @@ final class WarmClaude {
         // An old pipe may deliver after its process was replaced. It must
         // neither answer a new waiter's request nor stop the new process.
         guard self.process === process else { return }
-        guard permit.valid, permission?.valid == true else { stop(); return }
+        guard permit.valid, permission?.valid == true, (tidy || AIUse.level(in: permit.settings) != .off) else { stop(); return }
         guard !data.isEmpty else { return }
         buffer.append(data)
         while let end = buffer.firstIndex(of: 0x0A) {
@@ -326,25 +327,31 @@ private final class NonBlockingPipeWriter: @unchecked Sendable {
         guard !closed else { return }
         while !pending.isEmpty {
             let chunk = pending[0]
+            guard !chunk.isEmpty else { pending.removeFirst(); offset = 0; continue }
             var written = 0
             var err: Int32 = 0
+            var aiOff = false
             let allowed = permission.perform {
+                if !permission.tidy && AIUse.level(in: permission.settings) == .off {
+                    aiOff = true
+                    return
+                }
                 chunk.withUnsafeBytes { raw in
                     guard let base = raw.baseAddress else { return }
                     let n = Darwin.write(handle.fileDescriptor, base.advanced(by: offset), chunk.count - offset)
                     if n >= 0 { written = n } else { err = errno }
                 }
             }
-            guard allowed else {
+            guard allowed, !aiOff else {
                 close(notify: true)
                 return
             }
             if written > 0 {
+                if offset == 0 { ConsentAudit.record("provider.helper-message") }
                 offset += written
                 if offset >= chunk.count {
                     pending.removeFirst()
                     offset = 0
-                    ConsentAudit.record("provider.helper-message")
                 }
                 continue
             }

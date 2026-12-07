@@ -13,9 +13,9 @@ struct WarmClaudeWriteTests {
         return script
     }
 
-    private func isolatedWarm(script: URL, fixture: IsolatedProviderConsent, room: String) -> WarmClaude {
+    private func isolatedWarm(script: URL, fixture: IsolatedProviderConsent, room: String, background: Bool = true) -> WarmClaude {
         let launch = AgentLaunch(cli: "claude", binary: script.path, account: nil, env: ProcessInfo.processInfo.environment)
-        return WarmClaude(room: room, idle: 30, background: true, consent: fixture.consent, resolveLaunch: { launch }) { [] }
+        return WarmClaude(room: room, idle: 30, background: background, consent: fixture.consent, resolveLaunch: { launch }) { [] }
     }
 
     @Test func sendingToSlowReaderDoesNotBlockMainThread() async throws {
@@ -78,6 +78,7 @@ struct WarmClaudeWriteTests {
             try? FileManager.default.removeItem(at: roomURL)
         }
 
+        let auditBefore = ConsentAudit.snapshot()["provider.helper-message", default: 0]
         let admission = try #require(AIUse.backgroundPermit(in: fixture.settings))
         let tailMarker = "TAIL_SECRET_NEVER_DISCLOSED"
         // Exceed the kernel pipe buffer so the tail stays buffered in the writer.
@@ -102,8 +103,61 @@ struct WarmClaudeWriteTests {
         #expect(elapsed < 0.35, "AIUse.set(.off) stalled main thread for \(elapsed)s")
         #expect(!warm.running)
         #expect(answer == nil)
+        #expect(ConsentAudit.snapshot()["provider.helper-message", default: 0] == auditBefore + 1, "Partial write must still be recorded in ConsentAudit")
 
         // Wait past the child's sleep so it finishes reading whatever reached the pipe.
+        try await Task.sleep(nanoseconds: 550_000_000)
+        let received = (try? String(contentsOf: captured, encoding: .utf8)) ?? ""
+        #expect(!received.contains(tailMarker), "Remaining prompt bytes reached child after AIUse.set(.off)")
+    }
+
+    @Test func turningAIOffCancelsBlockedWriteOnNonBackgroundInstance() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("warm-claude-nonbg-off-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let captured = dir.appendingPathComponent("stdin.txt")
+        let script = try makeScript(in: dir, body: """
+            #!/bin/sh
+            trap '' TERM
+            sleep 0.4
+            cat > '\(captured.path)'
+            """)
+        let room = "agent/test-warm-nonbg-off-" + UUID().uuidString
+        let roomURL = Store.file(room)
+        let fixture = IsolatedProviderConsent("claude")
+        AIUse.set(.on, in: fixture.settings)
+
+        let warm = isolatedWarm(script: script, fixture: fixture, room: room, background: false)
+        defer {
+            warm.stop()
+            fixture.close()
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.removeItem(at: roomURL)
+        }
+
+        let auditBefore = ConsentAudit.snapshot()["provider.helper-message", default: 0]
+        let tailMarker = "NONBG_TAIL_SECRET_NEVER_DISCLOSED"
+        let payload = String(repeating: "b", count: 262_144) + tailMarker
+        let askTask = Task { @MainActor in
+            await warm.ask(payload, within: 5)
+        }
+
+        let deadline = Date().addingTimeInterval(3)
+        while !warm.running, Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(warm.running)
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        let before = ProcessInfo.processInfo.systemUptime
+        AIUse.set(.off, in: fixture.settings)
+        let elapsed = ProcessInfo.processInfo.systemUptime - before
+        let answer = await askTask.value
+
+        #expect(elapsed < 0.35, "AIUse.set(.off) stalled main thread for \(elapsed)s")
+        #expect(!warm.running)
+        #expect(answer == nil)
+        #expect(ConsentAudit.snapshot()["provider.helper-message", default: 0] == auditBefore + 1)
+
         try await Task.sleep(nanoseconds: 550_000_000)
         let received = (try? String(contentsOf: captured, encoding: .utf8)) ?? ""
         #expect(!received.contains(tailMarker), "Remaining prompt bytes reached child after AIUse.set(.off)")
