@@ -10574,9 +10574,10 @@ extension Browser: PageEvents {
             tab.stand(at: failed, failure: failureMessage)
             return
         }
-        // A sign-in or CLI proxy redirecting to localhost or 127.0.0.1 when
-        // nothing is listening: show the callback URL in the address bar as
-        // Chrome does so it can be copied, rather than staying on the old page.
+        // A sign-in or CLI proxy redirecting to a loopback callback (localhost,
+        // 127.0.0.1, [::1], *.localhost) when nothing is listening: show the
+        // callback URL in the address bar as Chrome does so it can be copied,
+        // rather than staying on the old page.
         if let failed = nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL,
            ["http", "https"].contains(failed.scheme?.lowercased() ?? ""),
            let host = failed.host(), LocalNetwork.space(of: host) == .loopback {

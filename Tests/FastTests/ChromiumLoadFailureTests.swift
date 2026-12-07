@@ -241,4 +241,30 @@ struct ChromiumLoadFailureTests {
         #expect(tab.address == callback)
         #expect(tab.failure == PageLoadFailure.message(domain: "net", code: -102))
     }
+
+    @Test func navigateToIgnoresStaleCookiesTouchedBeforeStartAndTracksRedirectAfterStart() throws {
+        let tab = Tab(shy: true), page = ChromiumPage(tab: tab), listener = Listener()
+        let remote = "oauth-navigate-to-" + UUID().uuidString
+        let stale = try #require(URL(string: "https://previous.example.test/page"))
+        let provider = try #require(URL(string: "https://accounts.example.test/oauth/authorize"))
+        let callback = try #require(URL(string: "http://127.0.0.1:8085/oauth2callback?code=abc&state=xyz"))
+        page.adoptRemote(remote); page.events = listener
+        defer { page.retire(call: false, pictureInPicture: false); ChromiumProcess.shared.detach(remote); tab.close() }
+        page.navigate(to: URLRequest(url: provider))
+        // Stale main-frame activity from before page.started must not replace navigationTarget.
+        page.cookiesTouched(stale, mainFrame: true)
+        page.receive(YabCoreEvent(name: "page.loadError", params: ["tab": .string(remote),
+            "code": .number(-102), "message": .string("net::ERR_CONNECTION_REFUSED"),
+            "url": .string(stale.absoluteString)]))
+        #expect(listener.failures.isEmpty)
+        // Once the new navigation starts, server-side redirect hops update navigationTarget.
+        page.receive(YabCoreEvent(name: "page.started", params: ["tab": .string(remote)]))
+        page.cookiesTouched(callback, mainFrame: true)
+        page.receive(YabCoreEvent(name: "page.loadError", params: ["tab": .string(remote),
+            "code": .number(-102), "message": .string("net::ERR_CONNECTION_REFUSED"),
+            "url": .string(callback.absoluteString)]))
+        #expect(listener.failures.count == 1)
+        #expect(listener.failures.first?.code == -102)
+        #expect((listener.failures.first?.userInfo[NSURLErrorFailingURLErrorKey] as? URL) == callback)
+    }
 }
