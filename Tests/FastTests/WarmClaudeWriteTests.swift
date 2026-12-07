@@ -6,50 +6,43 @@ import YabStore
 @MainActor
 @Suite(.serialized)
 struct WarmClaudeWriteTests {
-    private func makeSlowClaude(sleepSeconds: String, reply: String?) throws -> URL {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("warm-claude-test-" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    private func makeScript(in dir: URL, body: String) throws -> URL {
         let script = dir.appendingPathComponent("slow-claude")
-        let tail = reply.map { "IFS= read -r _line\nprintf '%s\\n' '\($0)'\n" } ?? "sleep 2\n"
-        let body = "#!/bin/sh\nsleep \(sleepSeconds)\n\(tail)"
         try body.write(to: script, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
         return script
     }
 
+    private func isolatedWarm(script: URL, fixture: IsolatedProviderConsent, room: String) -> WarmClaude {
+        let launch = AgentLaunch(cli: "claude", binary: script.path, account: nil, env: ProcessInfo.processInfo.environment)
+        return WarmClaude(room: room, idle: 30, background: true, consent: fixture.consent, resolveLaunch: { launch }) { [] }
+    }
+
     @Test func sendingToSlowReaderDoesNotBlockMainThread() async throws {
-        let script = try makeSlowClaude(sleepSeconds: "0.7", reply: #"{"type":"result","result":"ok"}"#)
-        let dir = script.deletingLastPathComponent()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("warm-claude-test-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let script = try makeScript(in: dir, body: """
+            #!/bin/sh
+            sleep 0.7
+            IFS= read -r _line
+            printf '{"type":"result","result":"ok"}\\n'
+            """)
         let room = "agent/test-warm-write-" + UUID().uuidString
         let roomURL = Store.file(room)
-        let previousEnv = ProcessInfo.processInfo.environment["YAB_AGENT_CLAUDE"]
-        let previousCached = Shell.cached
-        let previousLevel = AIUse.level()
-        let hadConsent = ProviderConsent.shared.allows("claude")
+        let fixture = IsolatedProviderConsent("claude")
+        AIUse.set(.on, in: fixture.settings)
 
-        setenv("YAB_AGENT_CLAUDE", script.path, 1)
-        Shell.cached = nil
-        AIUse.set(.on)
-        if !hadConsent { ProviderConsent.shared.grant("claude") }
-
-        let warm = WarmClaude(room: room, idle: 30, background: true) { [] }
+        let warm = isolatedWarm(script: script, fixture: fixture, room: room)
         defer {
             warm.stop()
-            if !hadConsent { ProviderConsent.shared.revoke("claude") }
-            AIUse.set(previousLevel)
-            Shell.cached = previousCached
-            if let previousEnv { setenv("YAB_AGENT_CLAUDE", previousEnv, 1) }
-            else { unsetenv("YAB_AGENT_CLAUDE") }
+            fixture.close()
             try? FileManager.default.removeItem(at: dir)
             try? FileManager.default.removeItem(at: roomURL)
         }
 
-        // Resolve launch environment before measuring so login-shell discovery
-        // does not skew main-thread latency or timeout windows.
-        _ = await AgentLaunch.environment()
         let probe = MainLagProbe()
         probe.start()
-        let admission = try #require(AIUse.backgroundPermit())
+        let admission = try #require(AIUse.backgroundPermit(in: fixture.settings))
         // 128 KiB exceeds the macOS kernel pipe buffer, so a synchronous write
         // on the main thread blocks until slow-claude wakes and reads stdin.
         let payload = String(repeating: "x", count: 131_072)
@@ -60,55 +53,102 @@ struct WarmClaudeWriteTests {
         #expect(maxLag < 0.35, "Main thread stalled for \(maxLag)s while writing to WarmClaude stdin")
     }
 
-    @Test func revokingAIWhilePipeIsBlockedDoesNotDeadlockOrStallMainThread() async throws {
-        let script = try makeSlowClaude(sleepSeconds: "1.2", reply: nil)
-        let dir = script.deletingLastPathComponent()
-        let room = "agent/test-warm-revoke-" + UUID().uuidString
+    @Test func turningAIOffCancelsBlockedWriteAndPreventsTailDisclosure() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("warm-claude-off-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let captured = dir.appendingPathComponent("stdin.txt")
+        // Ignore SIGTERM briefly so even if the child kept draining stdin after
+        // AIUse.set(.off), we verify no remaining prompt bytes are delivered.
+        let script = try makeScript(in: dir, body: """
+            #!/bin/sh
+            trap '' TERM
+            sleep 0.4
+            cat > '\(captured.path)'
+            """)
+        let room = "agent/test-warm-off-" + UUID().uuidString
         let roomURL = Store.file(room)
-        let previousEnv = ProcessInfo.processInfo.environment["YAB_AGENT_CLAUDE"]
-        let previousCached = Shell.cached
-        let previousLevel = AIUse.level()
-        let hadConsent = ProviderConsent.shared.allows("claude")
+        let fixture = IsolatedProviderConsent("claude")
+        AIUse.set(.on, in: fixture.settings)
 
-        setenv("YAB_AGENT_CLAUDE", script.path, 1)
-        Shell.cached = nil
-        AIUse.set(.on)
-        if !hadConsent { ProviderConsent.shared.grant("claude") }
-
-        let warm = WarmClaude(room: room, idle: 30, background: true) { [] }
+        let warm = isolatedWarm(script: script, fixture: fixture, room: room)
         defer {
             warm.stop()
-            if !hadConsent { ProviderConsent.shared.revoke("claude") }
-            AIUse.set(previousLevel)
-            Shell.cached = previousCached
-            if let previousEnv { setenv("YAB_AGENT_CLAUDE", previousEnv, 1) }
-            else { unsetenv("YAB_AGENT_CLAUDE") }
+            fixture.close()
             try? FileManager.default.removeItem(at: dir)
             try? FileManager.default.removeItem(at: roomURL)
         }
 
-        _ = await AgentLaunch.environment()
-        let admission = try #require(AIUse.backgroundPermit())
+        let admission = try #require(AIUse.backgroundPermit(in: fixture.settings))
+        let tailMarker = "TAIL_SECRET_NEVER_DISCLOSED"
+        // Exceed the kernel pipe buffer so the tail stays buffered in the writer.
+        let payload = String(repeating: "a", count: 262_144) + tailMarker
+        let askTask = Task { @MainActor in
+            await warm.ask(payload, within: 5, admission: admission)
+        }
+
+        let deadline = Date().addingTimeInterval(3)
+        while !warm.running, Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        #expect(warm.running)
+        // Give the initial nonblocking write chunk a moment to fill the pipe buffer.
+        try await Task.sleep(nanoseconds: 80_000_000)
+
+        let before = ProcessInfo.processInfo.systemUptime
+        AIUse.set(.off, in: fixture.settings)
+        let elapsed = ProcessInfo.processInfo.systemUptime - before
+        let answer = await askTask.value
+
+        #expect(elapsed < 0.35, "AIUse.set(.off) stalled main thread for \(elapsed)s")
+        #expect(!warm.running)
+        #expect(answer == nil)
+
+        // Wait past the child's sleep so it finishes reading whatever reached the pipe.
+        try await Task.sleep(nanoseconds: 550_000_000)
+        let received = (try? String(contentsOf: captured, encoding: .utf8)) ?? ""
+        #expect(!received.contains(tailMarker), "Remaining prompt bytes reached child after AIUse.set(.off)")
+    }
+
+    @Test func stoppingMidWriteDoesNotCrashWithSIGPIPEOrStallMainThread() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("warm-claude-stop-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let script = try makeScript(in: dir, body: """
+            #!/bin/sh
+            sleep 2
+            """)
+        let room = "agent/test-warm-stop-" + UUID().uuidString
+        let roomURL = Store.file(room)
+        let fixture = IsolatedProviderConsent("claude")
+        AIUse.set(.on, in: fixture.settings)
+
+        let warm = isolatedWarm(script: script, fixture: fixture, room: room)
+        defer {
+            warm.stop()
+            fixture.close()
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.removeItem(at: roomURL)
+        }
+
+        let admission = try #require(AIUse.backgroundPermit(in: fixture.settings))
         let payload = String(repeating: "y", count: 131_072)
         let askTask = Task { @MainActor in
             await warm.ask(payload, within: 5, admission: admission)
         }
 
-        // Wait until the helper process has spawned and the write is in flight.
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(3)
         while !warm.running, Date() < deadline {
-            try await Task.sleep(nanoseconds: 20_000_000)
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(warm.running)
         try await Task.sleep(nanoseconds: 50_000_000)
 
         let before = ProcessInfo.processInfo.systemUptime
-        AIUse.set(.off)
         warm.stop()
         let elapsed = ProcessInfo.processInfo.systemUptime - before
-        _ = await askTask.value
+        let answer = await askTask.value
 
-        #expect(elapsed < 0.35, "Changing AIUse while pipe write was blocked stalled main thread for \(elapsed)s")
+        #expect(elapsed < 0.35, "Stopping while pipe write was pending stalled main thread for \(elapsed)s")
+        #expect(answer == nil)
     }
 }
 
