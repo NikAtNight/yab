@@ -140,4 +140,42 @@ struct CaptureAskTests {
             #expect(tab.asks.isEmpty)
         }
     }
+
+    @Test func rememberedSiteGrantCancelledWhileWaitingForMacOSAddsNoBarredCard() {
+        fixture { browser, _, origin in
+            defer {
+                Browser.macStatusInTests = nil
+                Browser.macRequestInTests = nil
+            }
+            let factory = PageEngineFactory(kinds: [.chromium]) { tab, _ in ChromiumPage(tab: tab) }
+            let tab = Tab(bench: true, engine: .chromium, factory: factory)
+            tab.restore(url: URL(string: "https://\(origin.host)/call")!, title: "Call")
+            browser.outside.append(tab)
+            guard let page = tab.page as? ChromiumPage else { Issue.record("Chromium page missing"); return }
+            let site = Browser.origin(scheme: origin.scheme, host: origin.host, port: origin.port)
+            Store.settings.set(true, forKey: Browser.captureKey(site, .camera))
+
+            var heldReply: (@MainActor (Bool) -> Void)?
+            Browser.macStatusInTests = { _ in .notDetermined }
+            Browser.macRequestInTests = { _, done in heldReply = done }
+
+            let lifetime = PageFileRequest()
+            var replies: [PagePermission] = []
+            page.questionRequests.presentingPermission = lifetime
+            browser.askCapture(page, origin, .camera) { replies.append($0) }
+            page.questionRequests.presentingPermission = nil
+
+            #expect(heldReply != nil)
+            #expect(replies.isEmpty)
+
+            // Navigating away cancels the native permission request while macOS is asking.
+            lifetime.cancel()
+            #expect(replies == [.deny])
+
+            // Late denial from macOS must not complete twice or show .barred on the new page.
+            heldReply?(false)
+            #expect(replies == [.deny])
+            #expect(tab.asks.isEmpty)
+        }
+    }
 }

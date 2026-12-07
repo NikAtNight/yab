@@ -510,12 +510,29 @@ extension Browser {
                 decisionHandler(.grant)
                 return
             }
-            Self.request(asking) { [weak self, weak owner] granted in
+            var settled = false
+            let finish: @MainActor (PagePermission) -> Void = { reply in
+                guard !settled else { return }
+                settled = true
+                decisionHandler(reply)
+            }
+            let pageAddress = owner?.address
+            nativeLifetime?.whenCancelled {
+                finish(.deny)
+            }
+            Self.request(asking) { [weak self, weak owner, weak webView] granted in
+                guard !settled, nativeLifetime?.isActive != false else {
+                    finish(.deny)
+                    return
+                }
                 if granted {
-                    decisionHandler(.grant)
+                    finish(.grant)
                 } else {
-                    decisionHandler(.deny)
-                    if let self, let tab = owner {
+                    finish(.deny)
+                    // Only show the System Settings card if this tab is still on
+                    // the same page that made the request.
+                    if let self, let tab = owner, let webView,
+                       tab.builtPage === webView, tab.address == pageAddress {
                         let no = media.first { Self.macSaid($0) != .authorized } ?? .video
                         self.ask(PageAsk(kind: .barred(no == .video ? .camera : .microphone), host: host), on: tab) { _, _ in }
                     }
