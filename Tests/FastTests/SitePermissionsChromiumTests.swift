@@ -3,6 +3,7 @@ import Testing
 import YabCoreClient
 @testable import Fast
 
+@Suite(.serialized)
 struct SitePermissionsChromiumTests {
     /// A write of anything to the settings (a window frame, a scroll) reads
     /// them once and stops there when no answer a site was given changed.
@@ -73,5 +74,88 @@ struct SitePermissionsChromiumTests {
         #expect(!ChromiumPermissions.keeps(question, origin: origin, tab: tab))
         Browser.allowThisVisit(tab, site, .camera)
         #expect(ChromiumPermissions.keeps(question, origin: origin, tab: tab))
+    }
+
+    /// Greptile P1 regression: if a private tab navigates away while its Allow
+    /// permission.set request is still in flight (with a concurrent sync also
+    /// arriving mid-flight), writes stay serialized and Chromium still receives
+    /// the "default" reset once the Allow reply completes.
+    @Test @MainActor func privateGrantResetsWhenNavigatingDuringPendingAllow() async {
+        for fireConcurrentSync in [false, true] {
+            let client = NSObject()
+            let host = "private-race-\(UUID().uuidString.lowercased()).invalid"
+            let site = Browser.origin(scheme: "https", host: host, port: 443)
+            let factory = PageEngineFactory(kinds: [.chromium]) { tab, _ in ChromiumPage(tab: tab) }
+            let tab = Tab(shy: true, bench: true, engine: .chromium, factory: factory)
+            tab.restore(url: URL(string: "https://\(host)/record")!, title: "Record")
+            guard let page = tab.page as? ChromiumPage else { Issue.record("Chromium page missing"); return }
+            let profile = page.profile
+            defer {
+                ChromiumPermissions.resetForTests()
+                Browser.forgetVisit(tab)
+                tab.close()
+                ChromiumPrivateProfiles.release(tab)
+            }
+
+            ChromiumPermissions.registerForTests(profile, privateMode: true, client: client)
+
+            var sent: [[(origin: String, kind: String, value: String)]] = []
+            var allowReply: CheckedContinuation<Bool, Never>?
+            var allowStarted: CheckedContinuation<Void, Never>?
+            ChromiumPermissions.sendInTests = { sentProfile, entries in
+                #expect(sentProfile == profile)
+                sent.append(entries)
+                if sent.count == 1 {
+                    allowStarted?.resume()
+                    allowStarted = nil
+                    return await withCheckedContinuation { continuation in
+                        allowReply = continuation
+                    }
+                }
+                return true
+            }
+
+            Browser.allowThisVisit(tab, site, .cameraAndMicrophone)
+            let started = Task { @MainActor in
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    if !sent.isEmpty { continuation.resume() }
+                    else { allowStarted = continuation }
+                }
+            }
+            let firstSync = Task { @MainActor in
+                await ChromiumPermissions.syncForTests(profile, client: client)
+            }
+            await started.value
+            #expect(sent.count == 1)
+
+            // Leave the site while the initial Allow request is still pending.
+            tab.restore(url: URL(string: "https://other-\(host)/")!, title: "Other")
+            Browser.visitMoved(tab)
+
+            let secondSync: Task<Bool, Never>? = fireConcurrentSync
+                ? Task { @MainActor in await ChromiumPermissions.syncForTests(profile, client: client) }
+                : nil
+            await Task.yield()
+            await Task.yield()
+            // No second write may race ahead of the pending Allow.
+            #expect(sent.count == 1)
+
+            // Complete the held Allow reply: Chromium must immediately receive a reset.
+            #expect(allowReply != nil)
+            allowReply?.resume(returning: true)
+            allowReply = nil
+            #expect(await firstSync.value)
+            if let secondSync { #expect(await secondSync.value) }
+
+            #expect(sent.count == 2)
+            #expect(sent[0].map(\.kind) == ["camera", "microphone"])
+            #expect(sent[0].allSatisfy { $0.origin == "https://\(host)" && $0.value == "allow" })
+            #expect(sent[1].map(\.kind) == ["camera", "microphone"])
+            #expect(sent[1].allSatisfy { $0.origin == "https://\(host)" && $0.value == "default" })
+
+            // Converged: a follow-up sync sends nothing further.
+            #expect(await ChromiumPermissions.syncForTests(profile, client: client))
+            #expect(sent.count == 2)
+        }
     }
 }

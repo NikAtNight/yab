@@ -204,25 +204,31 @@ enum ChromiumPermissions {
     /// What every open profile was last brought to. Any write to the
     /// settings says only that something changed: one read of them all
     /// finds whether these answers did, rather than one per open profile.
-    private static var said: [String: Table]?
+    private static var said: [String: Table] = [:]
     /// In-memory applied table for private profiles, discarded on retirement.
     private static var privateApplied: [String: Table] = [:]
+    /// Per-profile serialized write chain so concurrent syncs never overlap
+    /// or leave an expired grant applied when a visit ends mid-flight.
+    private static var inFlight: [String: (id: UUID, task: Task<Bool, Never>)] = [:]
+    /// Test hook replacing the `permission.set` IPC call.
+    static var sendInTests: (@MainActor (_ profile: String, _ entries: [(origin: String, kind: String, value: String)]) async -> Bool)?
 
     /// A profile about to show pages: Chromium hears Yab's answers first.
     static func opened(_ profile: String, privateMode: Bool = false, core: YabCoreClient) async {
         watch()
         let id = ObjectIdentifier(core)
-        if open?.client != id { open = (id, [], []); said = nil; privateApplied = [:] }
+        if open?.client != id { open = (id, [], []); said = [:]; privateApplied = [:]; inFlight = [:] }
         let first = open?.profiles.insert(profile).inserted == true
         if privateMode { open?.privateProfiles.insert(profile) }
-        await apply(profile, privateMode: privateMode, core: core, goal: goal(profile, privateMode: privateMode), again: first)
+        _ = await sync(profile, privateMode: privateMode, core: core, again: first)
     }
 
     static func retirePrivate(_ profile: String) {
         open?.profiles.remove(profile)
         open?.privateProfiles.remove(profile)
-        said?[profile] = nil
+        said[profile] = nil
         privateApplied[profile] = nil
+        inFlight[profile] = nil
     }
 
     /// True when `goal` differs from what was last said to every profile.
@@ -230,28 +236,88 @@ enum ChromiumPermissions {
 
     /// `again`: the profile's first page under this helper, when everything
     /// is said again, in case Chromium lost it, not only what changed.
-    /// True when Chromium has `goal`.
+    /// True once Chromium holds the latest goal for `profile`.
     @discardableResult
-    private static func apply(_ profile: String, privateMode: Bool = false, core: YabCoreClient, goal: Table, again: Bool = false) async -> Bool {
-        var applied = privateMode
-            ? (privateApplied[profile] ?? [:])
-            : (Store.settings.dictionary(forKey: appliedKey(profile)) as? Table ?? [:])
-        if again { applied = applied.filter { goal[$0.key] == nil } }
-        let list = changes(from: applied, to: goal)
-        guard !list.isEmpty else { return true }
-        let entries = list.map { row in
-            JSONValue.object(["origin": .string(row.origin), "kind": .string(row.kind), "value": .string(row.value)])
-        }
-        guard (try? await core.request("permission.set", params: ["profile": .string(profile), "entries": .array(entries)])) != nil else { return false }
-        if privateMode {
-            if Self.open?.client == ObjectIdentifier(core), Self.open?.privateProfiles.contains(profile) == true {
-                privateApplied[profile] = goal
+    private static func sync(_ profile: String, privateMode: Bool, core: YabCoreClient, again: Bool = false) async -> Bool {
+        await sync(profile, privateMode: privateMode, client: ObjectIdentifier(core), again: again) { list in
+            let entries = list.map { row in
+                JSONValue.object(["origin": .string(row.origin), "kind": .string(row.kind), "value": .string(row.value)])
             }
-        } else {
-            Store.settings.set(goal, forKey: appliedKey(profile))
+            return (try? await core.request("permission.set", params: ["profile": .string(profile), "entries": .array(entries)])) != nil
         }
-        stopCapture(taken: list.filter { ["camera", "microphone"].contains($0.kind) && $0.value != "allow" }.map(\.origin), profile: profile)
-        return true
+    }
+
+    @discardableResult
+    private static func sync(_ profile: String, privateMode: Bool, client: ObjectIdentifier, again: Bool = false,
+                             send: @escaping @MainActor ([(origin: String, kind: String, value: String)]) async -> Bool) async -> Bool {
+        let previous = inFlight[profile]?.task
+        let token = UUID()
+        let task = Task<Bool, Never> { @MainActor in
+            _ = await previous?.value
+            var resend = again
+            while Self.open?.client == client, Self.open?.profiles.contains(profile) == true {
+                let target = goal(profile, privateMode: privateMode)
+                var applied = privateMode
+                    ? (privateApplied[profile] ?? [:])
+                    : (Store.settings.dictionary(forKey: appliedKey(profile)) as? Table ?? [:])
+                if resend { applied = applied.filter { target[$0.key] == nil } }
+                let list = changes(from: applied, to: target)
+                guard !list.isEmpty else {
+                    said[profile] = target
+                    return true
+                }
+                guard await send(list) else { return false }
+                guard Self.open?.client == client, Self.open?.profiles.contains(profile) == true else {
+                    return true
+                }
+                if privateMode {
+                    privateApplied[profile] = target
+                } else {
+                    Store.settings.set(target, forKey: appliedKey(profile))
+                }
+                said[profile] = target
+                stopCapture(taken: list.filter { ["camera", "microphone"].contains($0.kind) && $0.value != "allow" }.map(\.origin), profile: profile)
+                resend = false
+                // Re-check the latest goal after awaiting the reply: if a visit
+                // ended or changed while permission.set was in flight, loop
+                // immediately so Chromium does not keep an expired grant.
+                if goal(profile, privateMode: privateMode) == target {
+                    return true
+                }
+            }
+            return true
+        }
+        inFlight[profile] = (token, task)
+        let result = await task.value
+        if inFlight[profile]?.id == token { inFlight[profile] = nil }
+        return result
+    }
+
+    static func registerForTests(_ profile: String, privateMode: Bool, client: AnyObject) {
+        let id = ObjectIdentifier(client)
+        if open?.client != id { open = (id, [], []); said = [:]; privateApplied = [:]; inFlight = [:] }
+        open?.profiles.insert(profile)
+        if privateMode { open?.privateProfiles.insert(profile) }
+    }
+
+    @discardableResult
+    static func syncForTests(_ profile: String, client: AnyObject) async -> Bool {
+        let id = ObjectIdentifier(client)
+        guard open?.client == id, open?.profiles.contains(profile) == true, let send = sendInTests else { return false }
+        let isPrivate = open?.privateProfiles.contains(profile) == true
+        return await sync(profile, privateMode: isPrivate, client: id) { entries in
+            await send(profile, entries)
+        }
+    }
+
+    static func resetForTests() {
+        pending?.cancel()
+        pending = nil
+        open = nil
+        said = [:]
+        privateApplied = [:]
+        inFlight = [:]
+        sendInTests = nil
     }
 
     /// A stream in use doesn't hear a setting change: taken back, it stops
@@ -275,11 +341,7 @@ enum ChromiumPermissions {
         guard let core = ChromiumProcess.shared.connectedClient, let open, open.client == ObjectIdentifier(core),
               open.profiles.contains(profile) else { return }
         let isPrivate = open.privateProfiles.contains(profile)
-        let target = goal(profile, privateMode: isPrivate)
-        if await apply(profile, privateMode: isPrivate, core: core, goal: target),
-           Self.open?.client == open.client, Self.open?.profiles.contains(profile) == true, said != nil {
-            said?[profile] = target
-        }
+        _ = await sync(profile, privateMode: isPrivate, core: core)
     }
 
     /// Yab's answers changed, from a card, Site Controls, Settings or sync.
@@ -297,23 +359,17 @@ enum ChromiumPermissions {
             MainActor.assumeIsolated {
                 guard let core = ChromiumProcess.shared.connectedClient, let open, open.client == ObjectIdentifier(core) else { return }
                 let remembered = wanted()
-                let goals = Dictionary(uniqueKeysWithValues: open.profiles.map { profile in
+                let dirty = open.profiles.filter { profile in
                     let isPrivate = open.privateProfiles.contains(profile)
-                    return (profile, goal(profile, privateMode: isPrivate, remembered: isPrivate ? [:] : remembered))
-                })
-                guard goals != said else { return }
+                    let target = goal(profile, privateMode: isPrivate, remembered: isPrivate ? [:] : remembered)
+                    return due(target, after: said[profile]) || inFlight[profile] != nil
+                }
+                guard !dirty.isEmpty else { return }
                 Task { @MainActor in
-                    var whole = true
-                    for (profile, target) in goals {
+                    for profile in dirty {
                         guard Self.open?.client == open.client, Self.open?.profiles.contains(profile) == true else { continue }
                         let isPrivate = Self.open?.privateProfiles.contains(profile) == true
-                        if !(await apply(profile, privateMode: isPrivate, core: core, goal: target)) { whole = false }
-                    }
-                    if whole, Self.open?.client == open.client {
-                        let live = Self.open?.profiles ?? []
-                        var next = said ?? [:]
-                        for (profile, target) in goals where live.contains(profile) { next[profile] = target }
-                        said = next.filter { live.contains($0.key) }
+                        _ = await sync(profile, privateMode: isPrivate, core: core)
                     }
                 }
             }
