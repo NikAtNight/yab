@@ -160,15 +160,16 @@ enum ChromiumPermissions {
         return table
     }
 
-    /// What one profile's pages are told: everything remembered, and each
-    /// camera or microphone allowed on a visit still going on in a tab of
-    /// that profile (Browser.visitGrants), as a Chromium browser's "Allow this time" is
-    /// held in its settings until the tab closes or leaves the site. Chrome
-    /// reads only its settings to list a site's speakers and to let it pick
-    /// one: a yes held by Yab alone left a call without them.
-    static func goal(_ profile: String, remembered: Table? = nil,
+    /// What one profile's pages are told: everything remembered (for non-private
+    /// profiles), and each camera or microphone allowed on a visit still going on
+    /// in a tab of that profile (Browser.visitGrants), as a Chromium browser's
+    /// "Allow this time" is held in its settings until the tab closes or leaves
+    /// the site. Chrome reads only its settings to list a site's devices and
+    /// speakers, to report navigator.permissions.query, and to let a page pick
+    /// an output device: a yes held by Yab alone left a call without them.
+    static func goal(_ profile: String, privateMode: Bool = false, remembered: Table? = nil,
                      visits: [(site: String, types: Set<PageCapture>)]? = nil) -> Table {
-        var table = remembered ?? wanted()
+        var table = privateMode ? [:] : (remembered ?? wanted())
         for visit in visits ?? Browser.visitGrants(profile: profile) {
             let url = SiteNotices.webKitOrigin(visit.site)
             var kinds: [String] = []
@@ -195,21 +196,33 @@ enum ChromiumPermissions {
 
     private static func appliedKey(_ profile: String) -> String { "chromium.permissions.\(profile)" }
     /// The profiles open in this helper, by the helper that has them.
-    private static var open: (client: ObjectIdentifier, profiles: Set<String>)?
+    /// `privateProfiles` holds off-the-record profiles: they receive only their
+    /// own live visit grants and never read or write Store.settings.
+    private static var open: (client: ObjectIdentifier, profiles: Set<String>, privateProfiles: Set<String>)?
     private static var watching = false
     private static var pending: DispatchWorkItem?
     /// What every open profile was last brought to. Any write to the
     /// settings says only that something changed: one read of them all
     /// finds whether these answers did, rather than one per open profile.
     private static var said: [String: Table]?
+    /// In-memory applied table for private profiles, discarded on retirement.
+    private static var privateApplied: [String: Table] = [:]
 
     /// A profile about to show pages: Chromium hears Yab's answers first.
-    static func opened(_ profile: String, core: YabCoreClient) async {
+    static func opened(_ profile: String, privateMode: Bool = false, core: YabCoreClient) async {
         watch()
         let id = ObjectIdentifier(core)
-        if open?.client != id { open = (id, []); said = nil }
+        if open?.client != id { open = (id, [], []); said = nil; privateApplied = [:] }
         let first = open?.profiles.insert(profile).inserted == true
-        await apply(profile, core: core, goal: goal(profile), again: first)
+        if privateMode { open?.privateProfiles.insert(profile) }
+        await apply(profile, privateMode: privateMode, core: core, goal: goal(profile, privateMode: privateMode), again: first)
+    }
+
+    static func retirePrivate(_ profile: String) {
+        open?.profiles.remove(profile)
+        open?.privateProfiles.remove(profile)
+        said?[profile] = nil
+        privateApplied[profile] = nil
     }
 
     /// True when `goal` differs from what was last said to every profile.
@@ -219,8 +232,10 @@ enum ChromiumPermissions {
     /// is said again, in case Chromium lost it, not only what changed.
     /// True when Chromium has `goal`.
     @discardableResult
-    private static func apply(_ profile: String, core: YabCoreClient, goal: Table, again: Bool = false) async -> Bool {
-        var applied = Store.settings.dictionary(forKey: appliedKey(profile)) as? Table ?? [:]
+    private static func apply(_ profile: String, privateMode: Bool = false, core: YabCoreClient, goal: Table, again: Bool = false) async -> Bool {
+        var applied = privateMode
+            ? (privateApplied[profile] ?? [:])
+            : (Store.settings.dictionary(forKey: appliedKey(profile)) as? Table ?? [:])
         if again { applied = applied.filter { goal[$0.key] == nil } }
         let list = changes(from: applied, to: goal)
         guard !list.isEmpty else { return true }
@@ -228,17 +243,25 @@ enum ChromiumPermissions {
             JSONValue.object(["origin": .string(row.origin), "kind": .string(row.kind), "value": .string(row.value)])
         }
         guard (try? await core.request("permission.set", params: ["profile": .string(profile), "entries": .array(entries)])) != nil else { return false }
-        Store.settings.set(goal, forKey: appliedKey(profile))
-        stopCapture(taken: list.filter { ["camera", "microphone"].contains($0.kind) && $0.value != "allow" }.map(\.origin))
+        if privateMode {
+            if Self.open?.client == ObjectIdentifier(core), Self.open?.privateProfiles.contains(profile) == true {
+                privateApplied[profile] = goal
+            }
+        } else {
+            Store.settings.set(goal, forKey: appliedKey(profile))
+        }
+        stopCapture(taken: list.filter { ["camera", "microphone"].contains($0.kind) && $0.value != "allow" }.map(\.origin), profile: profile)
         return true
     }
 
-    /// A stream in use doesn't hear a setting change: taken back, it stops.
-    private static func stopCapture(taken origins: [String]) {
+    /// A stream in use doesn't hear a setting change: taken back, it stops
+    /// only in the profile whose grant was removed.
+    private static func stopCapture(taken origins: [String], profile: String) {
         guard !origins.isEmpty else { return }
         for browser in BrowserWindows.shared.browsers {
             for tab in browser.everyTab {
-                guard let page = tab.builtPage as? ChromiumPage, let origin = Browser.origin(of: tab.address),
+                guard let page = tab.builtPage as? ChromiumPage, page.profile == profile,
+                      let origin = Browser.origin(of: tab.address),
                       origins.contains(SiteNotices.webKitOrigin(origin)) else { continue }
                 page.stopNativeCapture(kind: "userMedia")
             }
@@ -251,7 +274,12 @@ enum ChromiumPermissions {
     static func settle(_ profile: String) async {
         guard let core = ChromiumProcess.shared.connectedClient, let open, open.client == ObjectIdentifier(core),
               open.profiles.contains(profile) else { return }
-        await apply(profile, core: core, goal: goal(profile))
+        let isPrivate = open.privateProfiles.contains(profile)
+        let target = goal(profile, privateMode: isPrivate)
+        if await apply(profile, privateMode: isPrivate, core: core, goal: target),
+           Self.open?.client == open.client, Self.open?.profiles.contains(profile) == true, said != nil {
+            said?[profile] = target
+        }
     }
 
     /// Yab's answers changed, from a card, Site Controls, Settings or sync.
@@ -269,14 +297,24 @@ enum ChromiumPermissions {
             MainActor.assumeIsolated {
                 guard let core = ChromiumProcess.shared.connectedClient, let open, open.client == ObjectIdentifier(core) else { return }
                 let remembered = wanted()
-                let goals = Dictionary(uniqueKeysWithValues: open.profiles.map { ($0, goal($0, remembered: remembered)) })
+                let goals = Dictionary(uniqueKeysWithValues: open.profiles.map { profile in
+                    let isPrivate = open.privateProfiles.contains(profile)
+                    return (profile, goal(profile, privateMode: isPrivate, remembered: isPrivate ? [:] : remembered))
+                })
                 guard goals != said else { return }
                 Task { @MainActor in
                     var whole = true
-                    for (profile, goal) in goals {
-                        if !(await apply(profile, core: core, goal: goal)) { whole = false }
+                    for (profile, target) in goals {
+                        guard Self.open?.client == open.client, Self.open?.profiles.contains(profile) == true else { continue }
+                        let isPrivate = Self.open?.privateProfiles.contains(profile) == true
+                        if !(await apply(profile, privateMode: isPrivate, core: core, goal: target)) { whole = false }
                     }
-                    if whole, Self.open?.client == open.client { said = goals }
+                    if whole, Self.open?.client == open.client {
+                        let live = Self.open?.profiles ?? []
+                        var next = said ?? [:]
+                        for (profile, target) in goals where live.contains(profile) { next[profile] = target }
+                        said = next.filter { live.contains($0.key) }
+                    }
                 }
             }
         }
@@ -288,12 +326,16 @@ enum ChromiumPermissions {
     /// to keep or forget its own copy of it.
     static func keeps(_ question: [String: JSONValue], origin: PageOrigin, tab: Tab? = nil) -> Bool {
         let site = Browser.origin(scheme: origin.scheme, host: origin.host, port: origin.port)
+        let privateTab = tab?.shy == true || (tab?.builtPage as? ChromiumPage)?.privateMode == true
         switch question["kind"]?.string ?? "" {
-        case "notifications": return SiteNotices.said(site) != nil
-        case "location": return Browser.locationSaid(site, host: origin.host) != nil
+        case "notifications": return !privateTab && SiteNotices.said(site) != nil
+        case "location": return !privateTab && Browser.locationSaid(site, host: origin.host) != nil
         case "capture":
             let camera = question["camera"] == .bool(true), microphone = question["microphone"] == .bool(true)
             let type: PageCapture = camera && microphone ? .cameraAndMicrophone : camera ? .camera : .microphone
+            if privateTab {
+                return tab.flatMap { Browser.allowedThisVisit($0, site, type) } == true
+            }
             return Store.settings.object(forKey: Browser.captureKey(site, type)) != nil
                 || Browser.covered(site, host: origin.host, type) == true
                 // Held for the visit (goal), and taken back when it ends.
@@ -303,10 +345,10 @@ enum ChromiumPermissions {
             return names.allSatisfy { name in
                 guard let name = name.string else { return false }
                 // Refused only until Yab quits, so Chromium mustn't keep it.
-                if name == "local-network" { return LocalNetwork.said(site, .local) == true }
-                if name == "loopback-network" { return LocalNetwork.said(site, .loopback) == true }
+                if name == "local-network" { return !privateTab && LocalNetwork.said(site, .local) == true }
+                if name == "loopback-network" { return !privateTab && LocalNetwork.said(site, .loopback) == true }
                 guard let kind = SitePermission(rawValue: name) else { return false }
-                return !kind.remembered || SitePermission.said(site, kind) != nil
+                return !kind.remembered || (!privateTab && SitePermission.said(site, kind) != nil)
             }
         default: return false
         }
