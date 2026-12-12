@@ -16,6 +16,15 @@ TEST_DIRS = (('Tests', 'FastTests'), ('Tests', 'MailCoreTests'))
 SOURCES = (('Sources', 'Fast'), ('Sources', 'YabDesign'), ('Sources', 'MailCore'),
            ('Sources', 'YabStore'), ('Sources', 'YabUpdate'))
 
+# These suites exercise the source through a differently named feature.
+EXTRA_SUITES = {
+    'Sources/Fast/ChromiumExtensionPackages.swift': {
+        'ChromiumStoreInstallsTests', 'ExtensionOneListTests', 'UnpackedIdentityTests',
+    },
+    'Sources/Fast/ChromiumPage.swift': {'ChromiumQuestionRequestTests'},
+    'Sources/Fast/SitePermissions.swift': {'ChromiumQuestionsTests'},
+}
+
 
 def words(name):
     return re.findall(r'[A-Z]+[0-9]*(?=[A-Z][a-z]|$)|[A-Z][a-z0-9]*|[a-z0-9]+', name)
@@ -214,6 +223,7 @@ def select(files, inventory):
                         fallback.add(suite)
             found = exact or partial or fallback
             if not found: return None
+            found.update(inventory['suites'].intersection(EXTRA_SUITES.get(file, ())))
         else: return None
         picked.update(found)
     return picked

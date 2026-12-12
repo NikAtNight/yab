@@ -347,6 +347,17 @@ class PublicSuiteSelectionTests(unittest.TestCase):
         self.assertIn('MailSlotsTests', inventory['suites'])
         self.assertEqual(selector.select(['Sources/MailCore/MailSlots.swift'], inventory), {'MailSlotsTests'})
 
+    def test_exact_matches_keep_package_and_permission_coverage(self):
+        inventory = selector.suites_at(ROOT)
+        packages = selector.select(['Sources/Fast/ChromiumExtensionPackages.swift'], inventory)
+        self.assertTrue({'ChromiumExtensionPackagesTests', 'ChromiumStoreInstallsTests',
+                         'ExtensionOneListTests', 'UnpackedIdentityTests'} <= packages)
+        self.assertNotIn('ExtensionPrivateTabsTests', packages)
+
+        page = selector.select(['Sources/Fast/ChromiumPage.swift'], inventory)
+        self.assertTrue({'ChromiumPageTests', 'ChromiumQuestionRequestTests'} <= page)
+        self.assertNotIn('ChromiumExtensionPackagesTests', page)
+
     def test_acronyms_split_as_single_words(self):
         self.assertEqual(selector.words('BoostAI'), ['Boost', 'AI'])
         self.assertEqual(selector.words('ChromiumDRMExtensionTests'), ['Chromium', 'DRM', 'Extension', 'Tests'])
@@ -358,7 +369,7 @@ class PublicSuiteSelectionTests(unittest.TestCase):
         inventory = selector.suites_at(ROOT)
         self.assertEqual(
             selector.select(['Sources/Fast/SitePermissions.swift'], inventory),
-            {'SitePermissionsTests', 'SitePermissionsChromiumTests'},
+            {'SitePermissionsTests', 'SitePermissionsChromiumTests', 'ChromiumQuestionsTests'},
         )
         self.assertEqual(
             selector.select(['Sources/Fast/ChromiumPrivateProfiles.swift'], inventory),
